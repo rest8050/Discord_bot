@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from . import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, build_index, hybrid_search
+from . import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, build_index
 
 # rag/ 프로젝트 루트 기준 절대경로 (실행 위치가 어디든 rag/data/를 가리키게 함)
 _RAG_ROOT = Path(__file__).resolve().parents[2]
@@ -19,9 +19,8 @@ def main():
     parser.add_argument("--overlap", type=int, default=DEFAULT_CHUNK_OVERLAP, help="청크 간 오버랩 문자 수")
     args = parser.parse_args()
 
-    build_index(args.pdf_path, args.output, args.chunk_size, args.overlap)
-
-    print("[하이브리드 BM25+벡터]", hybrid_search("what is React on this paper?", 3, source="react", min_page=1))
+    chunks = build_index(args.pdf_path, args.output, args.chunk_size, args.overlap)
+    print(f"인덱스 구축 완료: 청크 {len(chunks)}건 ({args.output})")
 
 
 if __name__ == "__main__":

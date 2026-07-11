@@ -1,7 +1,9 @@
-"""RAG 파이프라인 공개 API.
+"""RAG 수집(ingest) 파이프라인 공개 API.
 
 - 인덱스 구축: build_index(pdf_path, output_path)
-- 검색: search(query, ...), hybrid_search(query, ...)
+
+검색(서빙)은 이 패키지가 담당하지 않는다. 하이브리드 검색은
+mcp/server.py(MCP 서버)가 단일 진입점으로 서빙한다.
 """
 
 from . import index
@@ -13,7 +15,6 @@ from .ingest import (
     save_jsonl,
 )
 from .index import create_vectordb, vectorize_chunks
-from .retrieve import hybrid_search, reciprocal_rank_fusion, search
 
 __all__ = [
     "index",
@@ -23,9 +24,6 @@ __all__ = [
     "save_jsonl",
     "create_vectordb",
     "vectorize_chunks",
-    "search",
-    "hybrid_search",
-    "reciprocal_rank_fusion",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CHUNK_OVERLAP",
 ]
