@@ -28,6 +28,8 @@ load_dotenv(_APP_DIR / ".env")
 _MCP_PYTHON = _MCP_DIR / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 # Windows에서 npx는 npx.cmd로 실행해야 subprocess가 찾는다.
 _NPX = "npx.cmd" if os.name == "nt" else "npx"
+# GitHub 공식 MCP 서버 바이너리(다운로드 설치). tools/github-mcp/에 위치.
+_GH_SERVER = _ROOT / "tools" / "github-mcp" / ("github-mcp-server.exe" if os.name == "nt" else "github-mcp-server")
 
 # 플러그인 설정 — 여기에 항목 하나 추가 = 능력(소켓) 하나 추가.
 PLUGINS_CONFIG = {
@@ -40,6 +42,12 @@ PLUGINS_CONFIG = {
         command=_NPX,
         args=["-y", "@notionhq/notion-mcp-server"],
         env=os.environ.copy(),  # NOTION_TOKEN 포함 (위 load_dotenv로 로드됨)
+    ),
+    "github": StdioServerParameters(
+        command=str(_GH_SERVER),
+        args=["stdio", "--read-only"],  # 쓰기는 승인 게이트 생긴 뒤에 개방
+        # 서버는 GITHUB_PERSONAL_ACCESS_TOKEN을 기대하는데 .env엔 GITHUB_TOKEN으로 저장돼 있어 매핑.
+        env={**os.environ, "GITHUB_PERSONAL_ACCESS_TOKEN": os.environ.get("GITHUB_TOKEN", "")},
     ),
 }
 
@@ -80,7 +88,7 @@ class MCPPluginManager:
                         logger.error("Failed to connect to MCP Plugin [%s]: %s", name, e)
                 self._ready.set()
                 await self._stop.wait()  # close()가 신호할 때까지 세션 유지
-            # async with 탈출 = 세션 정리가 '이 태스크 안'에서 일어난다(크로스태스크 에러 없음)
+            # async with 탈출 = 세션 정리가 '이 태스크 안'에서 일어난다
         finally:
             self._ready.set()  # 초기화 중 예외로 못 set 한 경우 대비 (멱등)
 
