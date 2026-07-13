@@ -26,6 +26,7 @@ import re
 
 import discord
 from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage
 
 from agent.graph import graph
 
@@ -43,15 +44,16 @@ _run_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_RUNS)
 async def run_agent(user_message: str, *, channel_id: int, user_id: int) -> str:
     """에이전트 교체 지점(swap point): Discord 메시지 -> 에이전트 응답 텍스트.
 
-    나중에 그래프 State가 바뀌면(예: messages 기반 챗 에이전트로 전환)
-    이 함수의 입력/출력 매핑만 고치면 봇 배선은 그대로 재사용된다.
+    그래프는 messages 기반 ReAct 에이전트다. 입력은 HumanMessage 하나,
+    출력은 루프가 끝난 뒤의 마지막 메시지(최종 AI 응답) 텍스트다.
     channel_id는 추후 thread_id(대화 세션)로 쓰기 좋다.
     """
     result = await graph.ainvoke(
-        {"changeme": user_message},
+        {"messages": [HumanMessage(content=user_message)]},
+        config={"recursion_limit": 10},  # 도구 루프 폭주 방지 안전장치
         context={"my_configurable_param": f"discord:{channel_id}"},
     )
-    return str(result.get("changeme") or "(빈 응답)")
+    return str(result["messages"][-1].text or "(빈 응답)")
 
 
 def _strip_mention(content: str, bot_user_id: int, role_ids: set[int]) -> str:

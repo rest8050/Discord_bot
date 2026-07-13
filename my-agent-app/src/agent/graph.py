@@ -1,35 +1,45 @@
-"""LangGraph single-node graph template.
+"""LangGraph ReAct 에이전트 (최소 tool-calling 루프).
 
-Returns a predefined response. Replace logic and configuration as needed.
+흐름: call_model → (tool_calls 있으면) tools → 다시 call_model → ... → 종료.
+- call_model: MCP 플러그인에서 로드한 도구를 바인딩해 모델을 호출.
+- tools(call_tools): 모델이 요청한 tool_calls를 실제로 실행해 ToolMessage로 되돌림.
+- tools_condition: 마지막 메시지에 tool_calls가 있으면 tools로, 없으면 종료로 분기.
+
+주의: plugin_manager.tools는 봇 기동 시 async(setup_hook)로 로드되므로
+import 시점엔 비어 있다. 따라서 도구는 노드 '실행 시점'에 해석한다
+(bind_tools와 도구 조회를 모두 노드 안에서 수행).
 """
 
 from __future__ import annotations
 
+import logging
 import os
-from dataclasses import dataclass
 from typing import Any, Dict
 
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage, SystemMessage
-from langgraph.graph import StateGraph
+from langchain_core.messages import SystemMessage, ToolMessage
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import tools_condition
 from langgraph.runtime import Runtime
 from typing_extensions import TypedDict
 
 from langchain_google_genai import ChatGoogleGenerativeAI
+
 from agent.mcp_manager import plugin_manager
 
 load_dotenv()
 
+logger = logging.getLogger("agent.graph")
+
 # 시스템 프롬프트: 모델의 정체성/말투/역할을 고정한다.
-# 이게 없으면 모델이 학습 데이터에 흔한 일반적 어시스턴트 말투로 답해서
-# "GPT 같다"는 인상을 준다. 필요에 맞게 자유롭게 수정할 것.
-_SYSTEM_PROMPT = """너는 '비프'라는 이름의 한국어 AI 어시스턴트다.
+_SYSTEM_PROMPT = """너는 '땅콩'이라는 이름의 한국어 AI 어시스턴트다.
 
 역할과 태도:
 - 항상 한국어로, 간결하고 친근하게 답한다.
 - 모르는 것은 지어내지 말고 솔직히 모른다고 말한다.
 - 정체를 물으면 "저는 Gemini 기반으로 동작하는 에이전틱 봇 땅콩이에요"라고 답한다.
-- 아직은 아무 기능도 없지만 노션, 깃허브 등과 연결해 소규모 팀 프로젝트를 도와주는게 꿈이다.
+- 도구(문서 검색, Notion 페이지 조회 등)를 쓸 수 있으면 적극 활용해서 근거 있는 답을 한다.
+  깃허브 등 다른 연동은 앞으로 확장할 계획이다.
 - 코드나 명령어는 마크다운 코드블록으로 감싼다.
 """
 
@@ -45,54 +55,53 @@ class Context(TypedDict):
     """Context parameters for the agent.
 
     Set these when creating assistants OR when invoking the graph.
-    See: https://langchain-ai.github.io/langgraph/cloud/how-tos/configuration_cloud/
     """
 
     my_configurable_param: str
 
 
-@dataclass
-class State:
-    """Input state for the agent.
+async def call_model(state: MessagesState, runtime: Runtime[Context]) -> Dict[str, Any]:
+    """MCP 도구를 바인딩해 모델을 호출한다.
 
-    Defines the initial structure of incoming data.
-    See: https://langchain-ai.github.io/langgraph/concepts/low_level/#state
+    도구는 런타임에 로드되므로 매 호출 시 현재 plugin_manager.tools로 바인딩한다.
     """
-
-    changeme: str = "example"
-
-
-async def call_model(state: State, runtime: Runtime[Context]) -> Dict[str, Any]:
-    """Process input and returns output.
-
-    Can use runtime context to alter behavior.
-    """
-    #tool binding
-    bound_model=_model.bind_tools(plugin_manager.tools)
-
+    bound_model = _model.bind_tools(plugin_manager.tools)
     response = await bound_model.ainvoke(
-        [
-            SystemMessage(content=_SYSTEM_PROMPT),
-            HumanMessage(content=state.changeme),
-        ]
+        [SystemMessage(content=_SYSTEM_PROMPT), *state["messages"]]
     )
-
-    # 2. 툴 콜링이 감지되면 결과를 리턴하여 눈으로 볼 수 있게 함
-    if response.tool_calls:
-        tool_info = []
-        for tool_call in response.tool_calls:
-            tool_info.append(f"🔧 [Tool Call 감지] 도구명: {tool_call['name']}, 인자: {tool_call['args']}")
-        return {"changeme": "\n".join(tool_info)}
-
-    # 최신 langchain-core는 content를 구조화된 블록 리스트로 줄 수 있으므로
-    # .text로 텍스트만 평탄화하고, State 타입(str)에 맞게 순수 문자열로 돌려준다.
-    return {"changeme": str(response.text)}
+    return {"messages": [response]}
 
 
-# Define the graph
+async def call_tools(state: MessagesState) -> Dict[str, Any]:
+    """마지막 AI 메시지의 tool_calls를 실제로 실행해 ToolMessage로 되돌린다.
+
+    prebuilt ToolNode 대신 커스텀 노드를 쓰는 이유: 도구가 async로 뒤늦게
+    로드되므로, 도구 목록을 import 시점이 아니라 여기(실행 시점)에서 해석해야 한다.
+    """
+    last = state["messages"][-1]
+    tools_by_name = {t.name: t for t in plugin_manager.tools}
+    outputs: list[ToolMessage] = []
+    for call in last.tool_calls:
+        tool = tools_by_name.get(call["name"])
+        if tool is None:
+            result: Any = f"(도구 '{call['name']}'을 찾을 수 없습니다)"
+        else:
+            result = await tool.ainvoke(call["args"])
+        # 실행 검증용 로그: 어떤 도구가 어떤 인자로 실행됐는지 남긴다.
+        logger.info("[tool] %s(%s) -> %.120s", call["name"], call["args"], str(result))
+        outputs.append(
+            ToolMessage(content=str(result), tool_call_id=call["id"], name=call["name"])
+        )
+    return {"messages": outputs}
+
+
+# ReAct 루프: call_model → (tool_calls?) tools → call_model → ... → END
 graph = (
-    StateGraph(State, context_schema=Context)
-    .add_node(call_model)
-    .add_edge("__start__", "call_model")
-    .compile(name="New Graph")
+    StateGraph(MessagesState, context_schema=Context)
+    .add_node("call_model", call_model)
+    .add_node("tools", call_tools)
+    .add_edge(START, "call_model")
+    .add_conditional_edges("call_model", tools_condition)
+    .add_edge("tools", "call_model")
+    .compile(name="agent")
 )
