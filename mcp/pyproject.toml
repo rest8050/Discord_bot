@@ -1,0 +1,15 @@
+[project]
+name = "rag-mcp-server"
+version = "0.0.1"
+requires-python = ">=3.10"
+# retrieve.py가 실제로 import하는 것들:
+#   server.py       -> mcp (FastMCP)
+#   retrieve.py     -> langchain_chroma, langchain_huggingface, rank_bm25, sentence-transformers(bge-m3)
+# rag 패키지는 import하지 않으므로(자체 Chroma 구현) 의존성에서 제외한다.
+dependencies = [
+    "mcp>=1.28.1",
+    "langchain-chroma",
+    "langchain-huggingface",
+    "sentence-transformers",
+    "rank-bm25",
+]

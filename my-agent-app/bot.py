@@ -29,6 +29,8 @@ from dotenv import load_dotenv
 
 from agent.graph import graph
 
+from agent.mcp_manager import plugin_manager
+
 logger = logging.getLogger("discord_bot")
 
 _DISCORD_LIMIT = 2000  # Discord 메시지 최대 길이
@@ -82,9 +84,22 @@ def _chunk(text: str, limit: int = _DISCORD_LIMIT) -> list[str]:
 class AgentBot(discord.Client):
     """멘션 또는 DM에 반응해 LangGraph 에이전트를 실행하는 봇."""
 
+    async def setup_hook(self) -> None:
+        """봇 구동 시 백그라운드로 MCP 서버 세션들을 초기화합니다."""
+        logger.info("Initializing MCP plugins...")
+        await plugin_manager.initialize()
+        logger.info("MCP plugins initialized successfully.")
+
+    async def close(self) -> None:
+        """봇 종료 시 MCP 세션들을 정리합니다."""
+        logger.info("Closing MCP plugins...")
+        await plugin_manager.close()
+        await super().close()
+
     async def on_ready(self) -> None:
         """로그인 완료 로그를 남긴다."""
         logger.info("로그인 완료: %s (id=%s)", self.user, self.user.id)
+
 
     async def on_message(self, message: discord.Message) -> None:
         """DM이거나 봇이 멘션된 메시지에만 에이전트로 응답한다."""

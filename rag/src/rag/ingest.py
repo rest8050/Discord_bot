@@ -158,6 +158,12 @@ def chunk_pages(
                     break
                 overlap_units.insert(0, u)
                 overlap_len += len(u[0])
+            # 짧은 유닛(<=overlap) 뒤에 긴 유닛이 오면 오버랩+현재유닛이 여전히
+            # chunk_size를 넘어, i가 전진하지 못하고 같은 오버랩을 무한 flush하게 된다.
+            # unit_len <= chunk_size는 위 가드로 보장되므로, 이 경우 오버랩을 버려서
+            # 다음 루프에서 현재 유닛이 반드시 새 청크에 수용되도록(=i 전진) 한다.
+            if overlap_len + unit_len > chunk_size:
+                overlap_units, overlap_len = [], 0
             current_units = overlap_units
             current_len = overlap_len
             # i는 그대로 두고 다음 루프에서 현재 unit을 새 청크에 채움

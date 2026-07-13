@@ -11,13 +11,13 @@ requires-python = ">=3.10"
 dependencies = [
     "discord-py>=2.4",
     "langchain-google-genai>=4.2.7",
+    "langchain-mcp-adapters>=0.3.0",
     "langgraph>=1.0.0",
+    "mcp>=1.28.1",
     "python-dotenv>=1.0.1",
-    "rag",
 ]
-
-[tool.uv.sources]
-rag = { path = "../rag", editable = true }
+# rag는 봇에서 직접 import하지 않는다(RAG는 mcp/ 플러그인이 자기 환경에서 담당).
+# 봇 환경에 torch 등 무거운 ML 의존성이 딸려오지 않도록 의존성에서 제외한다.
 
 
 [project.optional-dependencies]
