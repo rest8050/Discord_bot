@@ -22,10 +22,15 @@ _MCP_DIR = _ROOT / "mcp"
 # mcp_manager는 bot.main()의 load_dotenv()보다 먼저 import되므로 여기서 직접 로드한다.
 load_dotenv(_APP_DIR / ".env")
 
-# rag MCP 서버는 자기 전용 환경(mcp/.venv)에서 실행한다.
+# rag MCP 서버는 자기 전용 환경(mcp/의 uv 프로젝트)에서 실행한다.
 # 봇(my-agent-app) 환경엔 langchain-chroma/huggingface 등 서버 의존성이 없어서
 # 봇 파이썬으로 띄우면 서버가 백그라운드 초기화에서 조용히 실패한다.
-_MCP_PYTHON = _MCP_DIR / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+# 인터프리터 경로를 손으로 찾는 대신 `uv run --project mcp`로 위임한다:
+# uv가 올바른 venv를 해석하고 uv.lock에 맞춰 auto-sync하므로 위 "조용히 실패"가 사라지고,
+# Scripts/python.exe vs bin/python 분기도 uv가 처리한다.
+# uv는 npx와 달리 진짜 .exe라 Windows에서도 _NPX 같은 .cmd 특수처리가 필요 없다
+# (CreateProcess는 .exe만 자동 탐색, .cmd는 안 함 — npx만 .cmd가 필요했던 이유).
+_UV = "uv"
 # Windows에서 npx는 npx.cmd로 실행해야 subprocess가 찾는다.
 _NPX = "npx.cmd" if os.name == "nt" else "npx"
 # GitHub 공식 MCP 서버 바이너리(다운로드 설치). tools/github-mcp/에 위치.
@@ -34,8 +39,10 @@ _GH_SERVER = _ROOT / "tools" / "github-mcp" / ("github-mcp-server.exe" if os.nam
 # 플러그인 설정 — 여기에 항목 하나 추가 = 능력(소켓) 하나 추가.
 PLUGINS_CONFIG = {
     "rag": StdioServerParameters(
-        command=str(_MCP_PYTHON),
-        args=[str(_MCP_DIR / "server.py")],
+        command=_UV,
+        # --project로 mcp env만 잡고 cwd는 그대로 둔다: retrieve.py의 CHROMA_DIR가
+        # __file__ 기준이라 cwd와 무관하므로 --directory는 불필요.
+        args=["run", "--project", str(_MCP_DIR), "python", str(_MCP_DIR / "server.py")],
         env=os.environ.copy(),
     ),
     "notion": StdioServerParameters(
