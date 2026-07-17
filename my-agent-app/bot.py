@@ -28,7 +28,7 @@ import discord
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 
-from agent.graph import graph
+from agent.graph import checkpointed_graph as graph
 
 from agent.mcp_manager import plugin_manager
 
@@ -46,11 +46,15 @@ async def run_agent(user_message: str, *, channel_id: int, user_id: int) -> str:
 
     그래프는 messages 기반 ReAct 에이전트다. 입력은 HumanMessage 하나,
     출력은 루프가 끝난 뒤의 마지막 메시지(최종 AI 응답) 텍스트다.
-    channel_id는 추후 thread_id(대화 세션)로 쓰기 좋다.
+    channel_id를 thread_id로 써서 체크포인터(InMemorySaver)가 채널별 대화
+    히스토리를 누적한다 — 봇 프로세스가 살아있는 동안만 유지된다.
     """
     result = await graph.ainvoke(
         {"messages": [HumanMessage(content=user_message)]},
-        config={"recursion_limit": 10},  # 도구 루프 폭주 방지 안전장치
+        config={
+            "recursion_limit": 10,  # 도구 루프 폭주 방지 안전장치
+            "configurable": {"thread_id": f"discord:{channel_id}"},
+        },
         context={"my_configurable_param": f"discord:{channel_id}"},
     )
     return str(result["messages"][-1].text or "(빈 응답)")

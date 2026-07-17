@@ -17,7 +17,8 @@ import os
 from typing import Any, Dict
 
 from dotenv import load_dotenv
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import SystemMessage, ToolMessage, trim_messages
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import tools_condition
 from langgraph.runtime import Runtime
@@ -50,6 +51,11 @@ _model = ChatGoogleGenerativeAI(
     google_api_key=os.environ.get("GEMINI_API_KEY"),
 )
 
+# 저성능 모델일수록 히스토리가 길어지면 tool-call 정확도가 먼저 무너진다.
+# ponytail: 메시지 개수 기준 근사치라 tool 결과가 유독 크면 안 맞을 수 있음.
+#   그럴 땐 token_counter를 모델의 실제 토큰 카운터로 바꿀 것.
+_MAX_HISTORY_MESSAGES = 20
+
 
 class Context(TypedDict):
     """Context parameters for the agent.
@@ -66,8 +72,15 @@ async def call_model(state: MessagesState, runtime: Runtime[Context]) -> Dict[st
     도구는 런타임에 로드되므로 매 호출 시 현재 plugin_manager.tools로 바인딩한다.
     """
     bound_model = _model.bind_tools(plugin_manager.tools)
+    trimmed = trim_messages(
+        state["messages"],
+        strategy="last",
+        token_counter=len,
+        max_tokens=_MAX_HISTORY_MESSAGES,
+        start_on="human",
+    )
     response = await bound_model.ainvoke(
-        [SystemMessage(content=_SYSTEM_PROMPT), *state["messages"]]
+        [SystemMessage(content=_SYSTEM_PROMPT), *trimmed]
     )
     return {"messages": [response]}
 
@@ -99,12 +112,20 @@ async def call_tools(state: MessagesState) -> Dict[str, Any]:
 
 
 # ReAct 루프: call_model → (tool_calls?) tools → call_model → ... → END
-graph = (
+_builder = (
     StateGraph(MessagesState, context_schema=Context)
     .add_node("call_model", call_model)
     .add_node("tools", call_tools)
     .add_edge(START, "call_model")
     .add_conditional_edges("call_model", tools_condition)
     .add_edge("tools", "call_model")
-    .compile(name="agent")
 )
+
+# langgraph.json이 이 이름으로 참조한다(langgraph dev/Studio/배포). 플랫폼이 스레드
+# persistence를 자체 관리하므로 커스텀 checkpointer를 주면 로드 자체가 거부된다.
+graph = _builder.compile(name="agent")
+
+# bot.py는 플랫폼 없이 이 그래프를 라이브러리로 직접 호출(graph.ainvoke)한다 —
+# 플랫폼이 대신 넣어줄 persistence가 없으므로 여기서 직접 checkpointer를 붙인
+# 별도 컴파일본을 쓴다.
+checkpointed_graph = _builder.compile(name="agent", checkpointer=InMemorySaver())
