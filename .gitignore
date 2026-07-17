@@ -6,3 +6,4 @@ chroma_db/
 
 # 다운로드한 MCP 서버 바이너리 (github-mcp-server 등) — 재현은 릴리스에서 받으면 됨
 tools/
+TODOS.md

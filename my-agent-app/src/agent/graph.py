@@ -86,7 +86,10 @@ async def call_tools(state: MessagesState) -> Dict[str, Any]:
         if tool is None:
             result: Any = f"(도구 '{call['name']}'을 찾을 수 없습니다)"
         else:
-            result = await tool.ainvoke(call["args"])
+            try:
+                result = await tool.ainvoke(call["args"])
+            except Exception as e:
+                result = f"(도구 '{call['name']}' 실행 중 오류: {e})"
         # 실행 검증용 로그: 어떤 도구가 어떤 인자로 실행됐는지 남긴다.
         logger.info("[tool] %s(%s) -> %.120s", call["name"], call["args"], str(result))
         outputs.append(

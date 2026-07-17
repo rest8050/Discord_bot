@@ -13,3 +13,8 @@ dependencies = [
     "sentence-transformers",
     "rank-bm25",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]

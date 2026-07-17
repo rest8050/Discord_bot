@@ -22,32 +22,57 @@ _MCP_DIR = _ROOT / "mcp"
 # mcp_manager는 bot.main()의 load_dotenv()보다 먼저 import되므로 여기서 직접 로드한다.
 load_dotenv(_APP_DIR / ".env")
 
-# rag MCP 서버는 자기 전용 환경(mcp/.venv)에서 실행한다.
-# 봇(my-agent-app) 환경엔 langchain-chroma/huggingface 등 서버 의존성이 없어서
-# 봇 파이썬으로 띄우면 서버가 백그라운드 초기화에서 조용히 실패한다.
-_MCP_PYTHON = _MCP_DIR / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 # Windows에서 npx는 npx.cmd로 실행해야 subprocess가 찾는다.
 _NPX = "npx.cmd" if os.name == "nt" else "npx"
 # GitHub 공식 MCP 서버 바이너리(다운로드 설치). tools/github-mcp/에 위치.
 _GH_SERVER = _ROOT / "tools" / "github-mcp" / ("github-mcp-server.exe" if os.name == "nt" else "github-mcp-server")
 
+# 이 앱의 시크릿. 자식 MCP 프로세스(특히 서드파티 npm 패키지인 notion-mcp-server)에는
+# 그 프로세스가 실제로 쓰는 시크릿만 넘긴다 — os.environ.copy() 그대로 넘기면 필요 없는
+# DISCORD_BOT_TOKEN/GEMINI_API_KEY까지 서드파티 프로세스에 노출된다.
+_APP_SECRETS = ("DISCORD_BOT_TOKEN", "GEMINI_API_KEY", "NOTION_TOKEN", "GITHUB_TOKEN")
+
+
+def _child_env(*drop: str) -> dict:
+    """os.environ 사본에서 이 자식 프로세스가 안 쓰는 시크릿만 제거해 반환한다.
+
+    화이트리스트가 아니라 블랙리스트인 이유: uv/npx는 PATH·APPDATA·SYSTEMROOT 등
+    다수의 시스템 환경변수에 암묵적으로 의존한다(특히 Windows). 필요한 것만 골라
+    넘기는 화이트리스트는 그 의존성을 다 못 맞춰 조용히 깨지기 쉽다.
+    """
+    env = os.environ.copy()
+    for key in drop:
+        env.pop(key, None)
+    return env
+
+
 # 플러그인 설정 — 여기에 항목 하나 추가 = 능력(소켓) 하나 추가.
 PLUGINS_CONFIG = {
+    # rag MCP 서버는 자기 전용 환경(mcp/pyproject.toml)에서 실행한다.
+    # 봇(my-agent-app) 환경엔 langchain-chroma/huggingface 등 서버 의존성이 없어서
+    # 봇 파이썬으로 띄우면 서버가 백그라운드 초기화에서 조용히 실패한다.
+    # --directory로 mcp/ 프로젝트를 지정하면 uv가 그 프로젝트의 venv를 자동으로
+    # sync/사용한다(.venv 경로를 OS별로 직접 조립할 필요가 없다).
     "rag": StdioServerParameters(
-        command=str(_MCP_PYTHON),
-        args=[str(_MCP_DIR / "server.py")],
-        env=os.environ.copy(),
+        command="uv",
+        args=["--directory", str(_MCP_DIR), "run", "server.py"],
+        env=_child_env(*_APP_SECRETS),  # rag는 이 앱의 시크릿을 하나도 쓰지 않는다.
     ),
     "notion": StdioServerParameters(
         command=_NPX,
         args=["-y", "@notionhq/notion-mcp-server"],
-        env=os.environ.copy(),  # NOTION_TOKEN 포함 (위 load_dotenv로 로드됨)
+        # NOTION_TOKEN만 필요. 나머지 3개 시크릿은 서드파티 npm 패키지에 노출하지 않는다.
+        env=_child_env("DISCORD_BOT_TOKEN", "GEMINI_API_KEY", "GITHUB_TOKEN"),
     ),
     "github": StdioServerParameters(
         command=str(_GH_SERVER),
         args=["stdio", "--read-only"],  # 쓰기는 승인 게이트 생긴 뒤에 개방
         # 서버는 GITHUB_PERSONAL_ACCESS_TOKEN을 기대하는데 .env엔 GITHUB_TOKEN으로 저장돼 있어 매핑.
-        env={**os.environ, "GITHUB_PERSONAL_ACCESS_TOKEN": os.environ.get("GITHUB_TOKEN", "")},
+        # GITHUB_TOKEN 원본 키는 남겨둘 이유가 없으니 제거하고 매핑된 키만 남긴다.
+        env={
+            **_child_env("DISCORD_BOT_TOKEN", "GEMINI_API_KEY", "NOTION_TOKEN", "GITHUB_TOKEN"),
+            "GITHUB_PERSONAL_ACCESS_TOKEN": os.environ.get("GITHUB_TOKEN", ""),
+        },
     ),
 }
 
