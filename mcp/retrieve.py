@@ -19,7 +19,7 @@ initialize()를 호출할 때 수행됩니다. server.py가 서버 startup 시 �
 - initialize()                               : 무거운 초기화 (블로킹, 멱등). 스레드에서 호출.
 - is_ready()                                 : 초기화 완료 여부 (bool)
 - hybrid_search_documents(query, k, ...)     : BM25+벡터 하이브리드 (포맷된 문자열 반환)
-- add_document(text, source)                 : 문서 1건 색인 + BM25 재구축
+- add_document(text, source)                 : 문서를 청크 단위로 나눠 색인 + BM25 재구축
 - collection_stats()                         : 저장 문서 개수
 - hybrid_search(query, k, ...)               : 하이브리드 검색 (구조화 결과 반환)
 
@@ -203,14 +203,53 @@ def hybrid_search_documents(query: str, k: int = 4, candidate_k: int = 20) -> st
     return "\n\n".join(formatted)
 
 
+_CHUNK_SIZE = 800  # 문자 수. bge-m3는 훨씬 긴 입력도 받지만, 짧게 쪼갤수록 검색 정밀도가 좋다.
+_CHUNK_OVERLAP = 100  # 청크 경계에서 문맥이 끊기지 않도록 앞 청크와 겹치는 문자 수.
+
+
+def _chunk_text(text: str, chunk_size: int = _CHUNK_SIZE, overlap: int = _CHUNK_OVERLAP) -> list[str]:
+    """긴 텍스트를 chunk_size 문자 단위로 나눈다.
+
+    가능하면 문단(\\n\\n) > 줄바꿈 > 공백 경계에서 자르고, 단어 중간에서 끊기는 걸 피한다.
+    """
+    text = text.strip()
+    if len(text) <= chunk_size:
+        return [text] if text else []
+
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        if end < len(text):
+            boundary = text.rfind("\n\n", start, end)
+            if boundary <= start:
+                boundary = text.rfind("\n", start, end)
+            if boundary <= start:
+                boundary = text.rfind(" ", start, end)
+            if boundary > start:
+                end = boundary
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start = end - overlap if end - overlap > start else end
+    return chunks
+
+
 def add_document(text: str, source: str = "manual") -> str:
-    """새 문서를 벡터스토어에 추가한다 (색인). 추가 후 BM25 인덱스도 함께 재구축된다."""
+    """새 문서를 청크 단위로 나눠 벡터스토어에 추가한다 (색인). 추가 후 BM25 인덱스도 함께 재구축된다."""
     from langchain_core.documents import Document
 
-    doc = Document(page_content=text, metadata={"source": source})
-    vectorstore.add_documents([doc])
+    chunks = _chunk_text(text)
+    if not chunks:
+        return "빈 문서는 추가하지 않았습니다."
+
+    docs = [
+        Document(page_content=chunk, metadata={"source": source, "chunk": i, "chunk_count": len(chunks)})
+        for i, chunk in enumerate(chunks)
+    ]
+    vectorstore.add_documents(docs)
     _rebuild_bm25_index()
-    return f"문서 1건을 추가했습니다. (source: {source})"
+    return f"문서를 {len(chunks)}개 청크로 나눠 추가했습니다. (source: {source})"
 
 
 def collection_stats() -> str:

@@ -90,6 +90,7 @@ class MCPPluginManager:
 
     def __init__(self) -> None:
         self.tools: List[BaseTool] = []
+        self.tools_by_domain: dict[str, List[BaseTool]] = {}
         self._task = None
         self._ready = asyncio.Event()  # 세션 오픈 + 툴 로드 완료
         self._stop = asyncio.Event()   # 종료 신호
@@ -106,6 +107,7 @@ class MCPPluginManager:
                         await session.initialize()
                         plugin_tools = await load_mcp_tools(session)
                         self.tools.extend(plugin_tools)
+                        self.tools_by_domain[name] = plugin_tools
                         logger.info(
                             "MCP Plugin [%s] connected. Loaded %d tools.", name, len(plugin_tools)
                         )
