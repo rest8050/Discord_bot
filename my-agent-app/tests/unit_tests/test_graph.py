@@ -38,30 +38,27 @@ def stub_model(monkeypatch):
 
 
 class _RouterStub:
-    """with_structured_output()이 반환하는 러너 흉내. 고정된 도메인만 돌려준다."""
+    """with_structured_output()이 반환하는 러너 흉내. 고정된 도메인 리스트를 한 번에 돌려준다."""
 
-    def __init__(self, domain: str) -> None:
-        self._domain = domain
+    def __init__(self, domains: list) -> None:
+        self._domains = domains
 
     async def ainvoke(self, messages):
-        return {"domain": self._domain}
+        return {"domains": self._domains}
 
 
 class _SupervisorModelStub:
     """supervisor(with_structured_output)와 call_model(bind_tools)을 함께 흉내내는 스텁.
 
-    첫 라우팅에서만 지정된 도메인을 고르고, 재방문부터는 FINISH를 골라 루프를 끝낸다.
+    supervisor는 LLM 호출 1회로 고정된 도메인 리스트를 한 번에 돌려준다(재방문 없음).
     """
 
-    def __init__(self, domain: str) -> None:
-        self.domain = domain
+    def __init__(self, domains: list) -> None:
+        self.domains = domains
         self.bound_tools = None
-        self._routed_once = False
 
     def with_structured_output(self, schema):
-        route = self.domain if not self._routed_once else "FINISH"
-        self._routed_once = True
-        return _RouterStub(route)
+        return _RouterStub(self.domains)
 
     def bind_tools(self, tools):
         self.bound_tools = tools
@@ -72,17 +69,19 @@ class _SupervisorModelStub:
 
 
 class _MultiDomainStub:
-    """정해진 라우팅/응답 시나리오를 순서대로 재생하는 스텁 (supervisor↔call_model 루프 검증용)."""
+    """정해진 도메인 계획(1회)과 도메인별 call_model 응답을 순서대로 재생하는 스텁."""
 
-    def __init__(self, route_sequence, response_sequence) -> None:
-        self._routes = list(route_sequence)
+    def __init__(self, domains, response_sequence) -> None:
+        self._domains = domains
         self._responses = list(response_sequence)
         self.bound_tools_calls: list = []
-        self.schema_enums: list = []
+        self.route_calls = 0
+        self.schema_captured: list = []
 
     def with_structured_output(self, schema):
-        self.schema_enums.append(schema["properties"]["domain"]["enum"])
-        return _RouterStub(self._routes.pop(0))
+        self.route_calls += 1
+        self.schema_captured = schema["properties"]["domains"]["items"]["enum"]
+        return _RouterStub(self._domains)
 
     def bind_tools(self, tools):
         self.bound_tools_calls.append(tools)
@@ -101,7 +100,7 @@ async def test_supervisor_narrows_tools_to_chosen_domain(monkeypatch):
         "tools_by_domain",
         {"alpha": [tool_a], "beta": [tool_b]},
     )
-    stub = _SupervisorModelStub(domain="alpha")
+    stub = _SupervisorModelStub(domains=["alpha"])
     monkeypatch.setattr(graph_module, "_model", stub)
 
     await graph.ainvoke({"messages": [HumanMessage("hi")]})
@@ -146,7 +145,7 @@ async def test_call_model_skips_skill_for_unknown_domain(monkeypatch):
     monkeypatch.setattr(graph_module.plugin_manager, "tools", [])
 
     await graph_module.call_model(
-        {"messages": [HumanMessage("hi")], "domain": "github"}, None
+        {"messages": [HumanMessage("hi")], "domain": "rag"}, None
     )
 
     assert captured["system"] == graph_module._SYSTEM_PROMPT
@@ -185,7 +184,7 @@ async def test_forced_domain_skips_supervisor_entirely(monkeypatch):
 
 
 async def test_new_turn_resets_stale_domain_from_previous_turn(monkeypatch):
-    """이전 턴이 domain='FINISH'로 끝나도, 새 턴이 domain=None을 명시하면 supervisor를 다시 거쳐야 한다.
+    """이전 턴이 domain='alpha'로 끝나도, 새 턴이 domain=None을 명시하면 supervisor를 다시 거쳐야 한다.
 
     체크포인터는 입력에 없는 키는 이전 값을 그대로 들고 있으므로, 호출부(run_agent)가
     매 턴 domain/forced_domain을 명시적으로 리셋해줘야 한다는 계약을 검증한다.
@@ -193,7 +192,7 @@ async def test_new_turn_resets_stale_domain_from_previous_turn(monkeypatch):
     tool_a = SimpleNamespace(name="tool_a")
     monkeypatch.setattr(graph_module.plugin_manager, "tools_by_domain", {"alpha": [tool_a]})
     stub = _MultiDomainStub(
-        route_sequence=["alpha", "FINISH", "alpha", "FINISH"],
+        domains=["alpha"],
         response_sequence=[AIMessage(content="a1"), AIMessage(content="a2")],
     )
     monkeypatch.setattr(graph_module, "_model", stub)
@@ -206,15 +205,14 @@ async def test_new_turn_resets_stale_domain_from_previous_turn(monkeypatch):
         {"messages": [HumanMessage("again")], "domain": None, "forced_domain": False}, config=config
     )
 
-    assert len(stub.schema_enums) == 4  # 턴마다 supervisor 2회(첫 방문+재방문) × 2턴
+    assert stub.route_calls == 2  # 턴마다 domain=None을 명시했으니 supervisor도 턴마다 1회씩
     assert first["messages"][-1].content == "a1"
     assert second["messages"][-1].content == "a2"
 
 
-async def test_supervisor_loops_across_domains_until_finish(monkeypatch):
-    """한 도메인으로 안 끝나면 supervisor로 되돌아가 다음 도메인을 고르고, FINISH가 나오면 끝나야 한다.
-
-    첫 방문에선 FINISH를 고를 수 없어야 한다(아직 아무 응답도 못 만든 채 끝나버리면 안 되므로).
+async def test_plan_covers_multiple_domains_without_revisiting_supervisor(monkeypatch):
+    """supervisor가 필요한 도메인을 한 번에 계획하면, 그 뒤론 supervisor를 다시 안 부르고
+    advance_domain(LLM 호출 없음)만으로 도메인을 순서대로 넘어가야 한다.
     """
     tool_a = SimpleNamespace(name="tool_a")
     tool_b = SimpleNamespace(name="tool_b")
@@ -224,7 +222,7 @@ async def test_supervisor_loops_across_domains_until_finish(monkeypatch):
         {"alpha": [tool_a], "beta": [tool_b]},
     )
     stub = _MultiDomainStub(
-        route_sequence=["alpha", "beta", "FINISH"],
+        domains=["alpha", "beta"],
         response_sequence=[AIMessage(content="a"), AIMessage(content="b")],
     )
     monkeypatch.setattr(graph_module, "_model", stub)
@@ -232,8 +230,8 @@ async def test_supervisor_loops_across_domains_until_finish(monkeypatch):
     result = await graph.ainvoke({"messages": [HumanMessage("hi")]})
 
     assert stub.bound_tools_calls == [[tool_a], [tool_b]]
-    assert stub.schema_enums[0] == ["alpha", "beta"]
-    assert stub.schema_enums[1] == ["alpha", "beta", "FINISH"]
+    assert stub.route_calls == 1  # 도메인 2개인데 supervisor는 한 번만 불려야 한다
+    assert stub.schema_captured == ["alpha", "beta"]
     assert result["messages"][-1].content == "b"
 
 

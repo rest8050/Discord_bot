@@ -66,7 +66,10 @@ PLUGINS_CONFIG = {
     ),
     "github": StdioServerParameters(
         command=str(_GH_SERVER),
-        args=["stdio", "--read-only"],  # 쓰기는 승인 게이트 생긴 뒤에 개방
+        # 쓰기는 승인 게이트 생긴 뒤에 개방(--read-only가 우선 적용돼 actions_run_trigger 등
+        # 쓰기성 도구도 자동으로 걸러진다). actions는 F6(비개발자 테스트 루프)의 CI 상태
+        # 조회·미리보기 링크 전달에 필요해 기본 toolset에 추가.
+        args=["stdio", "--read-only", "--toolsets", "default,actions"],
         # 서버는 GITHUB_PERSONAL_ACCESS_TOKEN을 기대하는데 .env엔 GITHUB_TOKEN으로 저장돼 있어 매핑.
         # GITHUB_TOKEN 원본 키는 남겨둘 이유가 없으니 제거하고 매핑된 키만 남긴다.
         env={

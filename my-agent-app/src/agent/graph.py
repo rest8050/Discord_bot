@@ -1,13 +1,17 @@
-"""LangGraph ReAct 에이전트 (supervisor 라우팅 루프 + tool-calling 루프).
+"""LangGraph ReAct 에이전트 (plan-and-execute: supervisor 1회 계획 + tool-calling 루프).
 
-흐름: supervisor(도메인 선택) → call_model → (tool_calls 있으면) tools → 다시
-call_model → (tool_calls 다 끝나면) 다시 supervisor → ... → FINISH면 종료.
-- supervisor: 지금까지의 대화/도구 결과를 보고 다음에 필요한 MCP 도메인
-  (rag/notion/github) 하나를 고르거나, 더 필요 없으면 FINISH를 고른다.
-  단, 첫 방문(아직 아무 도메인도 안 골랐을 때)엔 FINISH를 고를 수 없다 —
-  안 그러면 응답 한 번 못 만든 채 그래프가 끝나버린다. 연결된 도메인 자체가
-  없으면(테스트, MCP 미연결) 라우팅콜 없이 폴백해서 예전처럼 한 번만 돈다.
-- call_model: supervisor가 고른 도메인의 도구만 바인딩해 모델을 호출.
+흐름: supervisor(필요한 도메인 전부를 순서대로 한 번에 계획) → call_model →
+(tool_calls 있으면) tools → 다시 call_model → (그 도메인이 끝나면) 계획에
+남은 도메인이 있으면 advance_domain(LLM 호출 없음)으로 다음 도메인으로 →
+없으면 종료.
+- supervisor: 대화를 보고 이 요청 처리에 필요한 MCP 도메인(rag/notion/github)을
+  필요한 만큼 순서대로 배열로 한 번에 고른다. 도메인이 끝날 때마다 다시 LLM을
+  불러 "더 필요한가"를 묻던 이전 설계는 도메인 N개당 supervisor 호출이 N+1번
+  들었다 — 그 비용을 없애는 게 이 구조의 목적. 연결된 도메인 자체가 없으면
+  (테스트, MCP 미연결) 라우팅콜 없이 폴백해서 예전처럼 한 번만 돈다.
+- advance_domain: 계획된 도메인 큐에서 다음 도메인을 꺼내 state에 반영만
+  하는 순수 함수(LLM 호출 없음).
+- call_model: 현재 도메인의 도구만 바인딩해 모델을 호출.
   skills/{domain}.md가 있으면 그 절차/포맷 지시문을 시스템 프롬프트에 덧붙인다
   (없는 도메인은 기본 프롬프트만 사용).
 - tools(call_tools): 모델이 요청한 tool_calls를 실제로 실행해 ToolMessage로 되돌림.
@@ -16,10 +20,11 @@ call_model → (tool_calls 다 끝나면) 다시 supervisor → ... → FINISH�
 로드되므로 import 시점엔 비어 있다. 따라서 도구는 노드 '실행 시점'에 해석한다
 (with_structured_output/bind_tools와 도구 조회를 모두 노드 안에서 수행).
 
-ponytail: supervisor가 계속 FINISH를 안 고르면(도메인을 왔다갔다) 루프가 안
-끝날 수 있는데, 별도 방문 횟수 가드 없이 LangGraph의 recursion_limit(호출 시
-config로 지정, 기본 25)에 기댄다. 실제로 자주 걸리면 그때 방문 도메인 집합을
-state에 쌓아 방문 횟수를 명시적으로 제한할 것.
+ponytail: 도메인 개수만큼 그래프 스텝이 느는 건 여전하다(합친 건 supervisor
+재호출뿐, 도메인별 call_model/tools 왕복은 그대로다). recursion_limit(bot.py에서
+지정)이 실질 상한이니, 도메인 3개 이상이 얽힌 요청을 자주 받게 되면 그 값을
+올리거나 call_model이 도메인 큐를 내부에서 직접 소비하도록(그래프 스텝 자체를
+합치는) 더 큰 리팩터를 검토할 것.
 """
 
 from __future__ import annotations
@@ -89,46 +94,47 @@ class Context(TypedDict):
 
 
 class AgentState(MessagesState):
-    """supervisor가 고른 도메인 이름을 얹은 상태. 없으면(폴백) 전체 tool을 쓴다.
+    """supervisor가 계획한 도메인 큐를 얹은 상태.
 
+    domain: 지금 처리 중인 도메인. 없으면(폴백) 전체 tool을 쓴다.
+    domain_queue: 아직 처리 안 한 나머지 도메인들(처리할 순서대로).
     forced_domain: 슬래시 커맨드처럼 domain을 호출부가 미리 못박은 경우 True.
-    이땐 supervisor를 아예 건너뛰고, 끝난 뒤에도 다시 돌아가지 않는다(한 도메인만).
+    이땐 supervisor를 아예 건너뛰고, 끝난 뒤에도 큐를 보지 않는다(한 도메인만).
     """
 
     domain: str
+    domain_queue: list[str]
     forced_domain: bool
 
 
-_SUPERVISOR_PROMPT = """다음 도메인 중 이 요청을 처리하는 데 가장 알맞은 것 하나를 고른다: {domains}
-확신이 안 서면 그냥 가장 그럴듯한 도메인을 골라라 — 도구가 안 맞으면 그 단계에서 드러난다.
-"""
-
-_SUPERVISOR_REVISIT_PROMPT = """지금까지의 대화와 도구 실행 결과를 보고 다음 중 하나를 고른다.
-- 요청을 마저 처리하는 데 더 필요한 도메인이 있으면 그 이름: {domains}
-- 이미 충분히 답할 수 있으면: FINISH
+_SUPERVISOR_PROMPT = """다음 도메인 중 이 요청을 처리하는 데 필요한 것을 전부, 처리할 순서대로 고른다: {domains}
+확신이 안 서면 가장 그럴듯한 도메인 하나만 골라라 — 도구가 안 맞으면 그 단계에서 드러난다.
 """
 
 
 async def supervisor(state: AgentState, runtime: Runtime[Context]) -> Dict[str, Any]:
-    """다음에 필요한 MCP 도메인을 고르거나(FINISH면 종료) 이후 call_model이 그 tool만 bind하게 한다.
+    """이 요청 처리에 필요한 MCP 도메인을 순서대로 한 번에 계획한다(LLM 호출 1회).
 
-    첫 방문(domain 미정)엔 FINISH를 선택지에서 뺀다 — 허용하면 응답 한 번 못 만든 채
-    그래프가 끝나버릴 수 있다.
+    이전엔 도메인 하나 끝날 때마다 supervisor를 다시 불러 "더 필요한가"를 물었다
+    (도메인 N개 = 호출 N+1회). 그 대신 처음에 필요한 도메인 전부를 배열로 받아
+    domain_queue에 쌓아두고, advance_domain(LLM 호출 없음)으로 순서대로 소비한다.
     """
     domains = list(plugin_manager.tools_by_domain.keys())
     if not domains:
-        return {"domain": None}
-
-    is_first_visit = state.get("domain") is None
-    choices = domains if is_first_visit else [*domains, "FINISH"]
-    prompt = _SUPERVISOR_PROMPT if is_first_visit else _SUPERVISOR_REVISIT_PROMPT
+        return {"domain": None, "domain_queue": []}
 
     router = _model.with_structured_output(
         {
             "title": "Route",
             "type": "object",
-            "properties": {"domain": {"type": "string", "enum": choices}},
-            "required": ["domain"],
+            "properties": {
+                "domains": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": domains},
+                    "minItems": 1,
+                }
+            },
+            "required": ["domains"],
         }
     )
     trimmed = trim_messages(
@@ -139,13 +145,16 @@ async def supervisor(state: AgentState, runtime: Runtime[Context]) -> Dict[str, 
         start_on="human",
     )
     result = await router.ainvoke(
-        [SystemMessage(content=prompt.format(domains=domains)), *trimmed]
+        [SystemMessage(content=_SUPERVISOR_PROMPT.format(domains=domains)), *trimmed]
     )
-    return {"domain": result["domain"]}
+    picked = result["domains"] or [domains[0]]
+    return {"domain": picked[0], "domain_queue": picked[1:]}
 
 
-def _route_after_supervisor(state: AgentState) -> str:
-    return END if state.get("domain") == "FINISH" else "call_model"
+def advance_domain(state: AgentState) -> Dict[str, Any]:
+    """계획된 도메인 큐에서 다음 도메인을 꺼내 state에 반영한다(LLM 호출 없음)."""
+    queue = state["domain_queue"]
+    return {"domain": queue[0], "domain_queue": queue[1:]}
 
 
 def _route_from_start(state: AgentState) -> str:
@@ -202,37 +211,38 @@ async def call_tools(state: MessagesState) -> Dict[str, Any]:
 
 
 def _after_call_model(state: AgentState) -> str:
-    """tool_calls가 있으면 tools로, 없으면 도메인이 있을 때만 supervisor로 되돌아간다.
+    """tool_calls가 있으면 tools로, 없으면 큐에 남은 도메인이 있을 때만 advance_domain으로 간다.
 
-    domain이 강제 지정됐으면(forced_domain) 그 도메인 하나로 끝 — supervisor로
-    돌아가지 않는다. 도메인 자체가 없는 폴백(테스트, MCP 미연결)에선 되돌아가 봐야
-    supervisor가 항상 같은 폴백만 반복하므로, 그때도 바로 END로 끝낸다(예전 단발 동작).
+    domain이 강제 지정됐으면(forced_domain) 그 도메인 하나로 끝 — 큐를 보지 않는다.
+    도메인 자체가 없는 폴백(테스트, MCP 미연결)도 큐 없이 바로 끝(예전 단발 동작).
     """
     last = state["messages"][-1]
     if getattr(last, "tool_calls", None):
         return "tools"
-    if state.get("forced_domain"):
+    if state.get("forced_domain") or not plugin_manager.tools_by_domain:
         return END
-    return "supervisor" if plugin_manager.tools_by_domain else END
+    return "advance_domain" if state.get("domain_queue") else END
 
 
-# supervisor(도메인 or FINISH) → call_model → (tool_calls?) tools → call_model
-# → (더 필요하면) supervisor → ... → FINISH면 END.
+# supervisor(도메인 전부 계획, LLM 1회) → call_model → (tool_calls?) tools → call_model
+# → (큐에 남은 도메인 있으면) advance_domain(LLM 없음) → call_model → ... → END.
 _builder = (
     StateGraph(AgentState, context_schema=Context)
     .add_node("supervisor", supervisor)
     .add_node("call_model", call_model)
     .add_node("tools", call_tools)
+    .add_node("advance_domain", advance_domain)
     .add_conditional_edges(
         START, _route_from_start, {"supervisor": "supervisor", "call_model": "call_model"}
     )
+    .add_edge("supervisor", "call_model")
     .add_conditional_edges(
-        "supervisor", _route_after_supervisor, {"call_model": "call_model", END: END}
-    )
-    .add_conditional_edges(
-        "call_model", _after_call_model, {"tools": "tools", "supervisor": "supervisor", END: END}
+        "call_model",
+        _after_call_model,
+        {"tools": "tools", "advance_domain": "advance_domain", END: END},
     )
     .add_edge("tools", "call_model")
+    .add_edge("advance_domain", "call_model")
 )
 
 # langgraph.json이 이 이름으로 참조한다(langgraph dev/Studio/배포). 플랫폼이 스레드

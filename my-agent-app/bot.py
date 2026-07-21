@@ -69,7 +69,7 @@ async def run_agent(
             "forced_domain": domain is not None,
         },
         config={
-            "recursion_limit": 10,  # 도구 루프 폭주 방지 안전장치
+            "recursion_limit": 16,  # 도구 루프 폭주 방지 안전장치 (도메인당 ~4스텝, 최대 3~4도메인 계획까지 수용)
             "configurable": {"thread_id": f"discord:{channel_id}"},
         },
         context={"my_configurable_param": f"discord:{channel_id}"},
