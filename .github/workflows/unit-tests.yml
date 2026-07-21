@@ -5,7 +5,9 @@ name: CI
 on:
   push:
     branches: ["main"]
+    paths: ["my-agent-app/**"]
   pull_request:
+    paths: ["my-agent-app/**"]
   workflow_dispatch: # Allows triggering the workflow manually in GitHub UI
 
 permissions:
@@ -16,6 +18,10 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: my-agent-app
 
 jobs:
   unit-tests:
@@ -47,13 +53,13 @@ jobs:
       - name: Check README spelling
         uses: codespell-project/actions-codespell@v2
         with:
-          ignore_words_file: .codespellignore
-          path: README.md
+          ignore_words_file: my-agent-app/.codespellignore
+          path: my-agent-app/README.md
       - name: Check code spelling
         uses: codespell-project/actions-codespell@v2
         with:
-          ignore_words_file: .codespellignore
-          path: src/
+          ignore_words_file: my-agent-app/.codespellignore
+          path: my-agent-app/src/
       - name: Run tests with pytest
         run: |
           uv pip install pytest
